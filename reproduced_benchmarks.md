@@ -92,3 +92,7 @@
 | Alice In Wonderland       | Negin    | gpt-4o-2024-05-13              | accuracy                | 16.7        | 16.6           | [Paper](https://arxiv.org/abs/2406.02061) |
 | MedQA       | Asad    | gpt-4o-mini-2024-07-18                  | accuracy                      | 74.4%       | 72.4%           | [Vals.ai Leaderboard](https://www.vals.ai/benchmarks/medqa-02-03-2025) |
 |             |         | meta-llama/Llama-3.1-8B-Instruct        | accuracy                      | 63.6%       | 62.6%           | [Vals.ai Leaderboard](https://www.vals.ai/benchmarks/medqa-02-03-2025) |
+
+### LiveCodeBench stdin grading
+
+The LiveCodeBench score above predates the [script entry-point fix](https://github.com/mlfoundations/evalchemy/issues/149). Earlier graders could reject correct answers based on the spacing or quotes in a Python main guard. To check this behavior independently of model generation, run `python -m pytest tests/test_livecodebench_stdin.py`. The historical pass@1 has not been recomputed.

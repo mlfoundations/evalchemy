@@ -169,14 +169,19 @@ def run_test_func(completion, is_extracted, test_input, test_output):
 
 
 def run_test_std(completion, test_input, test_output):
-    with io.StringIO() as output:
-        sys.stdout = output
-        sys.stdin = io.StringIO(test_input)
+    with io.StringIO(test_input) as stdin, io.StringIO() as output:
+        previous_stdin, previous_stdout = sys.stdin, sys.stdout
+        sys.stdin, sys.stdout = stdin, output
         try:
-            exec(f'__name__ = "__main__"\n{completion}' if '__name__ == "__main__"' in completion else completion, {})
-            return output.getvalue().strip() == test_output, output.getvalue().strip()
+            exec(completion, {"__name__": "__main__"})
+        except SystemExit as exc:
+            # A script can finish with sys.exit() without ending the test worker.
+            if exc.code is not None and (not isinstance(exc.code, int) or exc.code != 0):
+                return False, "Error: script exited unsuccessfully"
         finally:
-            sys.stdout = sys.__stdout__
+            sys.stdin, sys.stdout = previous_stdin, previous_stdout
+        actual = output.getvalue().strip()
+        return actual == test_output, actual
 
 
 def prepare_test_input_output_functional(test_case, is_extracted):

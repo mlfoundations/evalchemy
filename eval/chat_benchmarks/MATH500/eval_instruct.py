@@ -7,6 +7,7 @@ from lm_eval.api.instance import Instance
 from lm_eval.api.model import LM
 from lm_eval.tasks.hendrycks_math.utils import is_equiv, last_boxed_only_string, remove_boxed
 
+from eval.chat_benchmarks.sample_utils import build_lm_eval_sample
 from eval.task import BaseBenchmark
 
 # Modified version of hendrycks_math with additional instruction to mark the solution with \\boxed
@@ -62,6 +63,7 @@ class MATH500Benchmark(BaseBenchmark):
 
         # Prepare instances for model
         all_instances = []
+        prompts = []
         if isinstance(model, lm_eval.models.huggingface.HFLM):
             model_name = model.pretrained
         elif isinstance(model, lm_eval.models.openai_completions.OpenAIChatCompletion):
@@ -74,6 +76,7 @@ class MATH500Benchmark(BaseBenchmark):
             ]
 
             templated_messages = self._prepare_messages(messages, model)
+            prompts.append(templated_messages)
 
             all_instances.append(
                 Instance(
@@ -104,7 +107,14 @@ class MATH500Benchmark(BaseBenchmark):
             example["model_output"] = output
             example["model_answer"] = self.extract_answer(output)
 
-        return {"examples": examples}
+        return {
+            "examples": examples,
+            "_prompts": prompts,
+            "_n_samples": {
+                "original": getattr(self, "_original_num_questions", len(examples)),
+                "effective": len(examples),
+            },
+        }
 
     def evaluate_responses(self, results: Dict[str, Any]) -> Dict[str, float]:
         """Evaluate the generated solution completions."""
@@ -114,14 +124,35 @@ class MATH500Benchmark(BaseBenchmark):
             return None
 
         examples = results["examples"]
+        prompts = results.pop("_prompts", [])
+        n_samples = results.pop("_n_samples", {"original": len(examples), "effective": len(examples)})
         total = len(examples)
         solved = sum(is_equiv(str(example["answer"]), example["model_answer"]) for example in examples)
+
+        samples = []
+        gen_kwargs = {"do_sample": False, "max_new_tokens": self.max_new_tokens, "temperature": 0.7}
+        for idx, example in enumerate(examples):
+            correct = bool(is_equiv(str(example["answer"]), example["model_answer"]))
+            samples.append(
+                build_lm_eval_sample(
+                    doc_id=idx,
+                    doc={k: v for k, v in example.items() if k not in ("model_output", "model_answer")},
+                    target=example["answer"],
+                    prompt=prompts[idx] if idx < len(prompts) else "",
+                    resps=[example["model_output"]],
+                    filtered_resps=[example["model_answer"]],
+                    metrics={"accuracy": float(correct)},
+                    gen_kwargs=gen_kwargs,
+                )
+            )
 
         results.update(
             {
                 "num_total": total,
                 "num_solved": solved,
                 "accuracy": solved / total,
+                "samples": samples,
+                "_n_samples": n_samples,
             }
         )
 
@@ -131,6 +162,7 @@ class MATH500Benchmark(BaseBenchmark):
         """Load MATH500 questions from the data file."""
         with open(self.data_file, "r") as f:
             questions = [json.loads(x) for x in f]
+        self._original_num_questions = len(questions)
 
         if self.debug:
             questions = questions[:2]

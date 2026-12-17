@@ -8,8 +8,9 @@ import logging
 
 from lm_eval.api.instance import Instance
 from lm_eval.api.model import LM
-from human_eval.evaluation import evaluate_functional_correctness
+from .human_eval.evaluation import evaluate_functional_correctness
 from .utils.utils import extract_generation_code, language_settings
+from eval.chat_benchmarks.sample_utils import build_lm_eval_sample
 from eval.task import BaseBenchmark
 
 
@@ -73,6 +74,9 @@ Please continue to complete the function. You are not allowed to modify the give
             or None for non-primary ranks
         """
         results = {}
+        prompts_by_lang = {}
+        original_total = 0
+        effective_total = 0
         temp_dir_obj = tempfile.TemporaryDirectory()
         temp_dir = temp_dir_obj.name
 
@@ -85,17 +89,21 @@ Please continue to complete the function. You are not allowed to modify the give
 
                 examples = [json.loads(x) for x in open(problem_file) if x.strip()]
                 self.logger.info(f"Loaded {len(examples)} examples for {lang}")
+                original_total += len(examples)
 
                 if self.debug:
                     examples = examples[:2]
                     self.logger.info("Debug mode: using first 2 examples only")
+                effective_total += len(examples)
 
                 all_instances = []
+                lang_prompts = []
                 for idx, example in enumerate(examples):
                     prompt = self.build_deepseekcoder_instruction(
                         language_settings[lang]["full_name"], example["prompt"]
                     )
                     inputs = self._prepare_messages([{"role": "user", "content": prompt}], model)
+                    lang_prompts.append(inputs)
 
                     all_instances.append(
                         Instance(
@@ -117,6 +125,8 @@ Please continue to complete the function. You are not allowed to modify the give
                 if model.rank != 0:
                     continue
 
+                prompts_by_lang[lang] = lang_prompts
+
                 generated_examples = []
                 for example, output in zip(examples, outputs):
                     example_with_output = example.copy()
@@ -136,6 +146,8 @@ Please continue to complete the function. You are not allowed to modify the give
                 self.logger.error(f"Error processing language {lang}: {str(e)}")
                 continue
 
+        results["_prompts"] = prompts_by_lang
+        results["_n_samples"] = {"original": original_total, "effective": effective_total}
         results["temp_dir_obj"] = temp_dir_obj
         return results
 
@@ -157,6 +169,10 @@ Please continue to complete the function. You are not allowed to modify the give
         temp_dir = temp_dir_obj.name
 
         evaluation_results = {}
+        samples = []
+        prompts_by_lang = results.get("_prompts", {})
+        n_samples = results.get("_n_samples")
+        gen_kwargs = {"max_new_tokens": self.max_tokens, "do_sample": False}
 
         for lang in self.languages:
             try:
@@ -167,17 +183,40 @@ Please continue to complete the function. You are not allowed to modify the give
                     self.logger.warning(f"Generated file not found: {temp_file_path}")
                     continue
 
-                result = evaluate_functional_correctness(
+                result, per_task_results = evaluate_functional_correctness(
                     input_file=temp_file_path,
                     tmp_dir=temp_dir,
                     n_workers=self.num_workers,
                     timeout=self.timeout,
                     problem_file=problem_file,
                     language=lang,
+                    return_results=True,
                 )
 
                 for metric, value in result.items():
                     evaluation_results[f"{lang}_{metric}"] = value
+
+                lang_examples = results.get(lang, [])
+                lang_prompts = prompts_by_lang.get(lang, [""] * len(lang_examples))
+                for ex, templated_prompt in zip(lang_examples, lang_prompts):
+                    task_id = ex["task_id"]
+                    eval_entries = sorted(per_task_results.get(task_id, []), key=lambda x: x[0])
+                    passed = bool(eval_entries[0][1]["passed"]) if eval_entries else False
+                    exec_result = eval_entries[0][1].get("result", "") if eval_entries else ""
+                    doc = {k: v for k, v in ex.items() if k not in ("output", "generation")}
+                    doc["language"] = lang
+                    samples.append(
+                        build_lm_eval_sample(
+                            doc_id=len(samples),
+                            doc=doc,
+                            target=ex.get("test", task_id),
+                            prompt=templated_prompt,
+                            resps=[ex.get("output", "")],
+                            filtered_resps=[ex.get("generation", "")],
+                            metrics={"passed": passed, "pass@1": float(passed), "result": exec_result},
+                            gen_kwargs=gen_kwargs,
+                        )
+                    )
 
                 self.logger.info(f"Completed evaluation for {lang}")
 
@@ -185,6 +224,12 @@ Please continue to complete the function. You are not allowed to modify the give
                 self.logger.error(f"Error evaluating {lang}: {str(e)}")
                 continue
 
+        if samples:
+            evaluation_results["samples"] = samples
+            evaluation_results["_n_samples"] = {
+                "original": n_samples["original"] if n_samples is not None else len(samples),
+                "effective": len(samples),
+            }
         temp_dir_obj.cleanup()
         return evaluation_results
 

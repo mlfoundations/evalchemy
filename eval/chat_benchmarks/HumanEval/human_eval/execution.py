@@ -8,6 +8,7 @@ import signal
 import random
 import subprocess
 import tempfile
+import threading
 import gzip
 import json
 from typing import *
@@ -19,6 +20,8 @@ tsc_exec = ""
 go_exec = ""
 php_exec = ""
 cs_exec = ""
+
+_FORK_LOCK = threading.Lock()
 
 
 def check_correctness(
@@ -561,11 +564,12 @@ def check_correctness(
             os.chdir(origin_path)
             shutil.rmtree(tmp_dir)
 
-    manager = multiprocessing.Manager()
-    result = manager.list()
+    with _FORK_LOCK:
+        manager = multiprocessing.Manager()
+        result = manager.list()
 
-    p = multiprocessing.Process(target=unsafe_execute, args=(tmp_dir,))
-    p.start()
+        p = multiprocessing.Process(target=unsafe_execute, args=(tmp_dir,))
+        p.start()
     p.join(timeout=timeout + 1)
     if p.is_alive():
         p.kill()

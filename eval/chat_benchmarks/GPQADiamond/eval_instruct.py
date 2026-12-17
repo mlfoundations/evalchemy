@@ -9,6 +9,7 @@ from datasets import load_dataset
 from lm_eval.api.instance import Instance
 from lm_eval.api.model import LM
 
+from eval.chat_benchmarks.sample_utils import build_lm_eval_sample
 from eval.task import BaseBenchmark
 
 from .testing_utils import get_multiple_choice_answer
@@ -78,6 +79,7 @@ class GPQADiamondBenchmark(BaseBenchmark):
             model_name = model.model_args["model"]
 
         all_outputs = []
+        prompts = [None] * len(examples)
 
         for i in range(self.n_repeat):
             all_instances = []
@@ -94,6 +96,8 @@ class GPQADiamondBenchmark(BaseBenchmark):
                 ]
 
                 templated_messages = self._prepare_messages(messages, model)
+                if i == 0:
+                    prompts[idx] = templated_messages
 
                 instance = Instance(
                     "generate_until",
@@ -125,7 +129,14 @@ class GPQADiamondBenchmark(BaseBenchmark):
             example["model_outputs"] = list(outputs)
             example["model_answers"] = [get_multiple_choice_answer(o) for o in outputs]
 
-        return {"examples": examples}
+        return {
+            "examples": examples,
+            "_prompts": prompts,
+            "_n_samples": {
+                "original": getattr(self, "_original_num_questions", len(examples)),
+                "effective": len(examples),
+            },
+        }
 
     def evaluate_responses(self, results: Dict[str, Any]) -> Dict[str, float]:
         """Evaluate the generated solution completions."""
@@ -133,6 +144,8 @@ class GPQADiamondBenchmark(BaseBenchmark):
             return None
 
         examples = results["examples"]
+        prompts = results.pop("_prompts", [])
+        n_samples = results.pop("_n_samples", {"original": len(examples), "effective": len(examples)})
         num_questions = len(examples)
 
         # Calculate accuracy for each repetition
@@ -155,6 +168,26 @@ class GPQADiamondBenchmark(BaseBenchmark):
         accuracy_std = np.std([result["accuracy"] for result in all_results])
         accuracy_std_err = np.std([result["accuracy"] for result in all_results]) / np.sqrt(self.n_repeat)
 
+        samples = []
+        gen_kwargs = {"do_sample": True, "temperature": 0.7, "max_new_tokens": self.max_new_tokens}
+        for idx, example in enumerate(examples):
+            per_repeat_correct = [
+                bool(example["answer"] == ans)
+                for ans in example["model_answers"]
+            ]
+            samples.append(
+                build_lm_eval_sample(
+                    doc_id=idx,
+                    doc={k: v for k, v in example.items() if k not in ("model_outputs", "model_answers")},
+                    target=example["answer"],
+                    prompt=prompts[idx] if idx < len(prompts) else "",
+                    resps=example["model_outputs"],
+                    filtered_resps=example["model_answers"],
+                    metrics={"accuracy": float(np.mean(per_repeat_correct)), "per_repeat_correct": per_repeat_correct},
+                    gen_kwargs=gen_kwargs,
+                )
+            )
+
         results.update(
             {
                 "num_total": num_questions,
@@ -163,6 +196,8 @@ class GPQADiamondBenchmark(BaseBenchmark):
                 "accuracy_avg": accuracy_avg,
                 "accuracy_std_err": accuracy_std_err,
                 "num_repeat": self.n_repeat,
+                "samples": samples,
+                "_n_samples": n_samples,
             }
         )
 
@@ -172,6 +207,7 @@ class GPQADiamondBenchmark(BaseBenchmark):
         """Load GPQADiamond questions from the dataset."""
         dataset = load_dataset(self.dataset_name, "gpqa_diamond", cache_dir=HF_HUB_CACHE)
         questions = [row for row in dataset["train"]]
+        self._original_num_questions = len(questions)
         if self.debug:
             questions = questions[:2]
         self.logger.info(f"Loaded {len(questions)} questions from {self.dataset_name}")

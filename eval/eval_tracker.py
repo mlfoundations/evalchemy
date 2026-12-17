@@ -13,7 +13,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 from huggingface_hub import model_info
 from lm_eval.loggers.evaluation_tracker import GeneralConfigTracker
-from lm_eval.utils import eval_logger, handle_non_serializable, hash_string, simple_parse_args_string
+from lm_eval.utils import eval_logger, handle_non_serializable, hash_string, sanitize_list, simple_parse_args_string
 
 from database.models import Dataset, EvalResult, EvalSetting, Model
 from database.utils import create_db_engine, create_tables, get_model_from_db, get_or_add_model_by_name, sessionmaker
@@ -171,6 +171,37 @@ class DCEvaluationTracker:
                 eval_logger.info(repr(e))
         else:
             eval_logger.info("Output path not provided, skipping saving results aggregated")
+
+    def save_results_samples(self, task_name: str, samples: list) -> None:
+        """Save per-sample evaluation results to a JSONL file."""
+        if not self.output_path:
+            eval_logger.info("Output path not provided, skipping saving results samples")
+            return
+        try:
+            path = Path(self.output_path) / self.general_config_tracker.model_name_sanitized
+            path.mkdir(parents=True, exist_ok=True)
+            date_id = getattr(self, "date_id", None) or datetime.now().isoformat().replace(":", "-")
+            file_results_samples = path.joinpath(f"samples_{task_name}_{date_id}.jsonl")
+            with file_results_samples.open("w", encoding="utf-8") as f:
+                for sample in samples:
+                    sanitized = dict(sample)
+                    if isinstance(sanitized.get("arguments"), (list, tuple)):
+                        arguments = {}
+                        for i, arg in enumerate(sanitized["arguments"]):
+                            arguments[f"gen_args_{i}"] = {}
+                            for j, tmp in enumerate(arg):
+                                arguments[f"gen_args_{i}"][f"arg_{j}"] = tmp
+                        sanitized["arguments"] = arguments
+                    if "resps" in sanitized:
+                        sanitized["resps"] = sanitize_list(sanitized["resps"])
+                    if "filtered_resps" in sanitized:
+                        sanitized["filtered_resps"] = sanitize_list(sanitized["filtered_resps"])
+                    if "target" in sanitized:
+                        sanitized["target"] = str(sanitized["target"])
+                    f.write(json.dumps(sanitized, default=handle_non_serializable, ensure_ascii=False) + "\n")
+            eval_logger.info(f"Wrote samples to: {file_results_samples}")
+        except Exception as e:
+            eval_logger.warning(f"Could not save results samples for {task_name}: {repr(e)}")
 
     def get_or_create_model(
         self, model_name: str, model_id: Optional[str], model_source: str = "hf"

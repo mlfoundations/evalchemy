@@ -222,7 +222,27 @@ def evaluate(
                     )
 
                 # Store results using valid tasks for correct mapping
+                log_samples = bool(args is not None and getattr(args, "log_samples", False))
                 for task, result in zip(valid_tasks, evaluate_results):
+                    if isinstance(result, dict):
+                        task_samples = result.pop("samples", None)
+                        task_n_samples = result.pop("_n_samples", None)
+                    else:
+                        task_samples = None
+                        task_n_samples = None
+                    if log_samples:
+                        if task_samples is not None:
+                            results.setdefault("samples", {})[task] = task_samples
+                            results.setdefault("configs", {})[task] = {"task": task}
+                            results.setdefault("n-samples", {})[task] = (
+                                task_n_samples
+                                if task_n_samples is not None
+                                else {"original": len(task_samples), "effective": len(task_samples)}
+                            )
+                        else:
+                            eval_logger.warning(
+                                f"Task {task} did not produce samples for --log_samples; skipping sample logging."
+                            )
                     results["results"][task] = result
 
     # Run pretrain evaluations if any exist
@@ -257,6 +277,16 @@ def evaluate(
                 )
                 if pretrain_results is not None:
                     results["results"].update(pretrain_results.get("results", {}))
+                    if "configs" in pretrain_results:
+                        results.setdefault("configs", {}).update(pretrain_results["configs"])
+                    if "n-samples" in pretrain_results:
+                        results.setdefault("n-samples", {}).update(pretrain_results["n-samples"])
+                    if getattr(args, "log_samples", False) and "samples" in pretrain_results:
+                        results.setdefault("samples", {}).update(pretrain_results["samples"])
+                    if "configs" in pretrain_results:
+                        results.setdefault("configs", {}).update(pretrain_results["configs"])
+                    if args.log_samples and "samples" in pretrain_results:
+                        results.setdefault("samples", {}).update(pretrain_results["samples"])
         except Exception as e:
             eval_logger.error(f"Error in pretrain evaluation: {str(e)}")
 
@@ -594,7 +624,7 @@ def handle_evaluation_output(
             rather than returning values.
     """
     if args.log_samples:
-        samples = results.pop("samples")
+        samples = results.pop("samples", {})
 
     dumped = json.dumps(
         results,
@@ -629,8 +659,8 @@ def handle_evaluation_output(
         )
 
     if args.log_samples:
-        for task_name, config in results["configs"].items():
-            evaluation_tracker.save_results_samples(task_name=task_name, samples=samples[task_name])
+        for task_name, task_samples in samples.items():
+            evaluation_tracker.save_results_samples(task_name=task_name, samples=task_samples)
 
     utils.eval_logger.info(
         f"Eval arugments: {args.model} ({args.model_args}), gen_kwargs: ({args.gen_kwargs}), "

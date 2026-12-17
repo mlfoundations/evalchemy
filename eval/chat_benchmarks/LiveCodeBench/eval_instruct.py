@@ -11,6 +11,7 @@ from datasets import Dataset, concatenate_datasets, load_dataset
 from lm_eval.api.instance import Instance
 from lm_eval.api.model import LM
 
+from eval.chat_benchmarks.sample_utils import build_lm_eval_sample
 from eval.task import BaseBenchmark
 
 from .livecodebench_utils import lcb_run, map_to_example, post_process_code, translate_private_test_cases
@@ -84,10 +85,12 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
         examples_dataset = self.load_questions()
         # Convert the dataset object to a list
         examples = list(examples_dataset)
+        original_num_questions = len(examples)
         if self.debug:
             examples = examples[:10]
 
         all_outputs = []
+        prompts = [None] * len(examples)
 
         for i in range(self.n_repeat):
             all_instances = []
@@ -112,6 +115,8 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
                 messages = [{"role": "user", "content": prompt_text}]
 
                 templated_messages = self._prepare_messages(messages, model)
+                if i == 0:
+                    prompts[idx] = templated_messages
 
                 instance = Instance(
                     "generate_until",
@@ -146,7 +151,11 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             example["model_answers"] = [has_code(o) for o in outputs]
             examples_list.append(example)
 
-        return {"examples": examples_list}
+        return {
+            "examples": examples_list,
+            "_prompts": prompts,
+            "_n_samples": {"original": original_num_questions, "effective": len(examples_list)},
+        }
 
     @staticmethod
     def check_correctness(problem: Dict, completion: str, timeout: float, is_extracted: bool = False) -> Dict:
@@ -248,6 +257,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
         run_stats = []
         num_questions = len(responses["examples"])
 
+        per_doc_samples = {}
         for repeat_idx, examples in examples_by_repeat.items():
             # Use ThreadPoolExecutor with limited concurrency
             results = []
@@ -283,9 +293,21 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             per_difficulty_correct = defaultdict(int)
             per_difficulty_total = defaultdict(int)
 
-            for result, example in results:
+            for idx, (result, example) in enumerate(results):
                 per_difficulty_correct[example["difficulty"]] += result["correctness"]
                 per_difficulty_total[example["difficulty"]] += 1
+                entry = per_doc_samples.setdefault(
+                    idx,
+                    {
+                        "example": example,
+                        "resps": [],
+                        "filtered_resps": [],
+                        "per_repeat_correct": [],
+                    },
+                )
+                entry["resps"].append(example.get("model_output", ""))
+                entry["filtered_resps"].append(example.get("model_answer", ""))
+                entry["per_repeat_correct"].append(bool(result["correctness"]))
 
             metrics = {
                 "total_correct": total_correct,
@@ -337,7 +359,31 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             self.logger.info(f"Accuracy {diff}: {mean:.2%} ± {stderr:.2%}")
 
         # Include raw results and examples in final metrics
+        prompts = responses.get("_prompts", [])
+        n_samples = responses.get("_n_samples", {"original": num_questions, "effective": num_questions})
+        gen_kwargs = {"do_sample": False, "max_new_tokens": self.max_new_tokens, "temperature": 0.7}
         final_metrics["raw_metrics"] = all_metrics
+        final_metrics["samples"] = [
+            build_lm_eval_sample(
+                doc_id=idx,
+                doc={
+                    k: v
+                    for k, v in entry["example"].items()
+                    if k not in ("model_output", "model_answer", "test", "public_test_cases")
+                },
+                target=entry["example"].get("task_id", idx),
+                prompt=prompts[idx] if idx < len(prompts) else "",
+                resps=entry["resps"],
+                filtered_resps=entry["filtered_resps"],
+                metrics={
+                    "accuracy": float(np.mean(entry["per_repeat_correct"])),
+                    "per_repeat_correct": entry["per_repeat_correct"],
+                },
+                gen_kwargs=gen_kwargs,
+            )
+            for idx, entry in sorted(per_doc_samples.items())
+        ]
+        final_metrics["_n_samples"] = n_samples
         final_metrics["examples"] = [result for result, _ in results]  # Include last run's examples
 
         # Add compatibility with precomputed_hf_lm.py

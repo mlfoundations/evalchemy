@@ -110,7 +110,7 @@ class AMC23Benchmark(BaseBenchmark):
 
             # Generate model responses
             self.logger.info("Generating responses for AMC23...")
-            outputs = self.compute(model, all_instances)
+            outputs = self.compute(model, all_instances, repeat_idx=i)
             all_outputs.append(outputs)
 
         # Return None early for non-primary ranks

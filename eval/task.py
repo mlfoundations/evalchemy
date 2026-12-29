@@ -78,7 +78,21 @@ class BaseBenchmark(ABC):
 
         return messages
 
-    def compute(self, model: LM, inputs: List[Instance], do_slice: bool = True) -> List[str]:
+    @staticmethod
+    def _check_repeat(batch, expected: int, task: str, repeat: int, rank: int) -> None:
+        context = f"{task} repeat {repeat}, rank {rank}"
+        if batch is None or isinstance(batch, (str, bytes)):
+            raise ValueError(f"{context}: expected {expected} responses, got {type(batch).__name__}")
+        if len(batch) != expected:
+            raise ValueError(f"{context}: expected {expected} responses, got {len(batch)}")
+        if any(item is None for item in batch):
+            raise ValueError(f"{context}: missing response in batch")
+
+    def compute(
+        self, model: LM, inputs: List[Instance], do_slice: bool = True, *, repeat_idx: Optional[int] = None
+    ) -> List[str]:
+        """For repeated evaluations, require one result per prompt before positional pairing."""
+
         inputs = self._normalize_model_args(model, inputs)
 
         # Add task_name to each instance
@@ -91,11 +105,18 @@ class BaseBenchmark(ABC):
         else:
             prompts = inputs
 
+        expected = len(inputs)
         results = model.generate_until(prompts)
         if model.world_size > 1:
             all_results = [None for _ in range(model.world_size)]
 
             dist.all_gather_object(all_results, results)
+
+            # Validate after the collective so a short shard cannot strand the other ranks.
+            if repeat_idx is not None:
+                for rank, batch in enumerate(all_results):
+                    count = len(range(rank, expected, model.world_size)) if do_slice else expected
+                    self._check_repeat(batch, count, task_name, repeat_idx, rank)
 
             # Merge results from all ranks
             length = sum(len(res) for res in all_results if res is not None)
@@ -106,6 +127,8 @@ class BaseBenchmark(ABC):
                         merged[i * model.world_size + rank] = item
             return merged
         else:
+            if repeat_idx is not None:
+                self._check_repeat(results, expected, task_name, repeat_idx, 0)
             return results
 
     @abstractmethod

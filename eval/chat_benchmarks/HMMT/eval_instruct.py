@@ -104,7 +104,7 @@ class HMMTBenchmark(BaseBenchmark):
 
             # Generate model responses
             self.logger.info("Generating responses for HMMT...")
-            outputs = self.compute(model, all_instances)
+            outputs = self.compute(model, all_instances, repeat_idx=i)
             all_outputs.append(outputs)
         # Return None early for non-primary ranks
         if model.rank != 0:
